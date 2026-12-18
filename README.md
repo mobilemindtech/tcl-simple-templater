@@ -183,6 +183,17 @@ puts [::SimpleTemplater::renderString "<template_string>" {
 ```
 <p>Hello John</p>
 ```
+#### String literals
+A quoted string can stand for a value, so that filters can be applied to it.
+Double or single quotes; a backslash takes the next character as it is
+(`\"`, `\'`, `\\`). The literal is plain text, never evaluated (`$`, `[ ]`,
+`{ }` come out as they are), and it is auto-escaped like any other value
+(`asset`, `upper` and `wrap` below being custom filters).
+```
+<link rel="stylesheet" href="{{ "css/app.css"|asset }}">
+<p>{{ 'it\'s'|upper }}</p>
+<p>{{ "a"|wrap:"b,c" }}</p>
+```
 #### Nested data structures
 #####`View`
 ```
@@ -376,6 +387,23 @@ Inactive members:
 		<tr><td>Philip Alex</td></tr>
 </table>
 ```
+### Tags in a line
+Block tags (`for`, `endfor`, `if`, `else`, `endif`) can be anywhere in a line,
+mixed with text, expressions and other tags, several in a line and nested:
+```html
+<nav>{% for l in locales %}<a href="?lang={{l}}">{{l}}</a> {% endfor %}</nav>
+<ul>{% for u in users %}<li>{% if u.admin %}<b>{{u.name}}</b>{% else %}{{u.name}}{% endif %}</li>{% endfor %}</ul>
+<p>{% if n == "1" %}one item{% else %}{{n}} items{% endif %}</p>
+```
+A line with only a block tag (and spaces) leaves no line in the output; any
+other line of the template is a line of the output, made of what its tags
+let through. A tag can open in one line and close in another:
+`<ul>{% for x in xs %}` ... `{% endfor %}</ul>` gives `<ul></ul>` for no items.
+
+A missing or mismatched `end` tag (`{% endif %}` closing a `for`) is an error
+when the template is compiled. A `{% ... %}` that is not a known tag is left
+in the output as it is.
+
 ## Auto-escaping
 Any variable used within the template would be auto-escaped.
 Consider an email id of a person saved as 
@@ -425,6 +453,9 @@ Syntax: `::SimpleTemplater::registerFilter -filter <filter_name> -safe <true|fal
 
 Apply the filter in your template
 `{{ index|modulus:"10" }}`
+
+The arguments come after the first `:`, in quotes, separated by commas:
+`{{ x|f:"a,b" }}` calls `f $x a b`. They are passed as text, never evaluated.
 
 #### Example using chained filters
 View

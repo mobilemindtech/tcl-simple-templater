@@ -1,0 +1,187 @@
+package require tcltest
+namespace import ::tcltest::*
+
+source [file join [file dirname [file normalize [info script]]] .. SimpleTemplater.tcl]
+
+proc r {tpl data} { ::SimpleTemplater::renderString $tpl $data }
+
+proc inline_upper {s} { string toupper $s }
+proc inline_wrap {s args} { return "$s<[join $args ,]>" }
+::SimpleTemplater::registerFilter -filter upper -proc inline_upper
+::SimpleTemplater::registerFilter -filter wrap -proc inline_wrap -safe true
+
+# ---------------------------------------------------------------- block tags
+
+test inline_for {a loop in the middle of a line} -body {
+    r {A {% for l in xs %}<{{l}}> {% endfor %}B} {xs {a b}}
+} -result {A <a> <b> B}
+
+test inline_for_empty {a loop without items leaves the text around it} -body {
+    r {A{% for l in xs %}<{{l}}>{% endfor %}B} {xs {}}
+} -result {AB}
+
+test inline_for_loop_count {} -body {
+    r {{% for x in xs %}{{loop.count}}:{{x}} {% endfor %}} {xs {a b}}
+} -result {1:a 2:b }
+
+test inline_for_two_vars {} -body {
+    r {{% for k, v in d %}{{k}}={{v}};{% endfor %}} {d {a 1 b 2}}
+} -result {a=1;b=2;}
+
+test inline_if_else {} -body {
+    list [r {[{% if a %}yes{% else %}no{% endif %}]} {a 1}] \
+         [r {[{% if a %}yes{% else %}no{% endif %}]} {a 0}] \
+         [r {[{% if a == "x" %}x{% endif %}]} {a x}] \
+         [r {[{% if not a %}empty{% endif %}{% if !a %}!{% endif %}]} {a ""}]
+} -result {{[yes]} {[no]} {[x]} {[empty!]}}
+
+test inline_several {several tags in a line} -body {
+    r {{% if a %}A{% endif %}-{% if b %}B{% else %}b{% endif %}-{% for x in xs %}{{x}}{% endfor %}} {a 1 b 0 xs {1 2 3}}
+} -result {A-b-123}
+
+test inline_nested {} -body {
+    r {[{% for x in xs %}{% if x == "b" %}<b>{{x}}</b>{% else %}{{x}}{% endif %},{% endfor %}]} {xs {a b c}}
+} -result {[a,<b>b</b>,c,]}
+
+test inline_nested_loops {} -body {
+    r {{% for x in xs %}{% for y in ys %}{{x}}{{y}} {% endfor %}{% endfor %}} {xs {1 2} ys {a b}}
+} -result {1a 1b 2a 2b }
+
+test inline_open_and_close_in_other_lines {a tag in a line with text, closed in another line} -body {
+    set t "<ul>{% for x in xs %}\n<li>{{x}}</li>\n{% endfor %}</ul>"
+    list [r $t {xs {a b}}] [r $t {xs {}}]
+} -result [list "<ul>\n<li>a</li>\n\n<li>b</li>\n</ul>" "<ul></ul>"]
+
+test inline_mixed_with_lone_tags {} -body {
+    r "<p>\n{% for x in xs %}\n  <i>{% if x == \"b\" %}B{% else %}{{x}}{% endif %}</i>\n{% endfor %}\n</p>" {xs {a b}}
+} -result "<p>\n  <i>a</i>\n  <i>B</i>\n</p>"
+
+test inline_after_lone_loop_without_items {text after a closing tag, nothing before} -body {
+    r "{% for x in xs %}\n{{x}}\n{% endfor %}tail" {xs {}}
+} -result {tail}
+
+test inline_text_after_tag_at_line_start {it is no longer dropped} -body {
+    r "x\n{% if a %} trailing\n{% endif %}" {a 1}
+} -result "x\n trailing"
+
+test inline_other_tags_are_text {an unknown {% %} stays as it is} -body {
+    r {a {% foo %} {% if a %}b{% endif %}} {a 1}
+} -result {a {% foo %} b}
+
+# ---------------------------------------------------------------- lone tags
+
+test lone_tags_leave_no_line {a tag alone in its line, with spaces, leaves no line} -body {
+    r "a\n  {% for x in xs %}  \n  {{x}}\n  {% endfor %} \nb" {xs {1 2}}
+} -result "a\n  1\n  2\nb"
+
+test lone_tags_first_and_last {} -body {
+    r "{% for x in xs %}\n{{x}}\n{% endfor %}" {xs {1 2}}
+} -result "1\n2"
+
+# ---------------------------------------------------------------- errors
+
+test inline_missing_end {} -body {
+    r {{% if a %}x} {a 1}
+} -returnCodes error -result {missing endif in template}
+
+test inline_end_without_start {} -body {
+    r {x{% endfor %}} {}
+} -returnCodes error -result {endfor without for in template}
+
+test inline_end_mismatch {} -body {
+    r {{% for x in xs %}{% endif %}} {}
+} -returnCodes error -result {endif without if in template}
+
+# ---------------------------------------------------------------- security
+
+test inline_text_is_not_evaluated {braces, brackets, $ and backslashes next to tags} -body {
+    set ::inline_hit 0
+    r "\} \{ \[set ::inline_hit 1\] \$x \\ {% for l in xs %}\}{{l}}\{ \[incr ::inline_hit\] \$l \\{% endfor %} \{\\" {xs {a b} x 1}
+} -result "\} \{ \[set ::inline_hit 1\] \$x \\ \}a\{ \[incr ::inline_hit\] \$l \\\}b\{ \[incr ::inline_hit\] \$l \\ \{\\" \
+  -cleanup { if {$::inline_hit} { error "template text was evaluated" } }
+
+test lone_tags_text_is_not_evaluated {unbalanced braces in the body of a loop} -body {
+    r "{% for l in xs %}\na \} b \{ \[x\] \$y \\\n{% endif %}" {xs {1}}
+} -returnCodes error -result {endif without if in template}
+
+test lone_tags_braces_in_loop {} -body {
+    r "{% for l in xs %}\na \} \[x\] \$y \\\n{{l}} \{\n{% endfor %}" {xs {1 2}}
+} -result "a \} \[x\] \$y \\\n1 \{\na \} \[x\] \$y \\\n2 \{"
+
+test inline_values_are_not_evaluated {} -body {
+    r {{% for l in xs %}{{l}}|{% if l == "x" %}{{l}}{% endif %}{% endfor %}} [list xs [list "\[exit\]" "\$y" "\{" "\\"]]
+} -result "\[exit\]|\$y|\{|\\|"
+
+# ---------------------------------------------------------------- extends
+
+test inline_in_extends_and_blocks {} -setup {
+    set d [makeDirectory inline1]
+    makeFile "<html>\n  <nav>\n        {% for l in locales %}<a href=\"?lang={{l}}\">{{l}}</a> {% endfor %}\n  </nav>\n  {% block body %}{% endblock %}\n</html>" layout.html $d
+    set page [makeFile "{% extends layout.html %}\n{% block body %}<p>{% for x in xs %}{% if x == \"b\" %}<b>{{x}}</b>{% else %}{{x}}{% endif %}{% endfor %}</p>{% endblock %}" page.html $d]
+} -body {
+    ::SimpleTemplater::render $page {locales {en pt} xs {a b}}
+} -cleanup {
+    removeDirectory inline1
+} -result "<html>\n  <nav>\n        <a href=\"?lang=en\">en</a> <a href=\"?lang=pt\">pt</a> \n  </nav>\n  <p>a<b>b</b></p>\n</html>"
+
+test inline_in_extends_block_with_lines {a block whose tags are on its own lines} -setup {
+    set d [makeDirectory inline2]
+    makeFile "<main>\n{% block body %}{% endblock %}\n</main>" layout.html $d
+    set page [makeFile "{% extends layout.html %}\n{% block body %}\n{% for x in xs %}\n<i>{{x}}</i>{% if x == \"a\" %},{% endif %}\n{% endfor %}\n{% endblock %}" page.html $d]
+} -body {
+    ::SimpleTemplater::render $page {xs {a b}}
+} -cleanup {
+    removeDirectory inline2
+} -result "<main>\n<i>a</i>,\n<i>b</i>\n</main>"
+
+# ---------------------------------------------------------------- literals
+
+test literal_with_filter {} -body {
+    list [r {{{"css/app.css"|upper}}} {}] [r {{{ 'x' | upper }}} {}] [r {{{"a"}}} {}] [r {{{""}}} {}]
+} -result {CSS/APP.CSS X a {}}
+
+test literal_with_filter_arguments {} -body {
+    r {{{"a"|wrap:"b,c"}} {{'a'|wrap:"2"}}} {}
+} -result {a<b,c> a<2>}
+
+test literal_is_escaped {auto-escaping as for any value, unless safe} -body {
+    list [r {{{"<a href='x'>"}}} {}] [r {{{"<b>"|safe}}} {}]
+} -result {{&lt;a href=&#39;x&#39;&gt;} <b>}
+
+test literal_backslash_escapes {} -body {
+    list [r {{{"say \"hi\""|safe}}} {}] [r {{{'it\'s'|safe}}} {}] [r {{{"a\\b"|safe}}} {}]
+} -result {{say "hi"} it's {a\b}}
+
+test literal_is_not_evaluated {} -body {
+    set ::literal_hit 0
+    set t "{{\"\$x \[set ::literal_hit 1\] \{a\} \} \{ \\\\ ;\"|safe}}{% if a %}{{'\[set ::literal_hit 1\]\$a\}'}}{% endif %}"
+    r $t {x 1 a 1}
+} -result "\$x \[set ::literal_hit 1\] \{a\} \} \{ \\ ;\[set ::literal_hit 1\]\$a\}" \
+  -cleanup { if {$::literal_hit} { error "literal was evaluated" } }
+
+test literal_with_closing_braces_inside {a closing pair in a literal does not end the expression} -body {
+    r "<{{\"a \}\} b\"|upper}}>" {}
+} -result "<A \}\} B>"
+
+test literal_unterminated {} -body {
+    r {{{"abc}}} {}
+} -returnCodes error -match glob -result {unterminated string literal*}
+
+test literal_followed_by_garbage {} -body {
+    r {{{"abc" x}}} {}
+} -returnCodes error -match glob -result {unexpected 'x' after string literal*}
+
+test filter_args_are_not_evaluated {} -body {
+    set ::args_hit 0
+    r {{{x|wrap:"[set ::args_hit 1],$x,{,}"}}} {x v}
+} -result "v<\[set ::args_hit 1\],\$x,\{,\}>" \
+  -cleanup { if {$::args_hit} { error "argument was evaluated" } }
+
+test literal_cached {the compiled template is reused} -body {
+    r {{{"z"|upper}}} {}
+    set p [dict get $::SimpleTemplater::stringCache {{{"z"|upper}}}]
+    r {{{"z"|upper}}} {}
+    expr {$p eq [dict get $::SimpleTemplater::stringCache {{{"z"|upper}}}]}
+} -result 1
+
+cleanupTests

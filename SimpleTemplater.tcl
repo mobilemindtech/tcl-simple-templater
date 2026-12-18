@@ -64,6 +64,41 @@ namespace eval ::SimpleTemplater {
         return [regsub -all {"} $str {\"}]
     }
 
+    # Template text as the inside of a "..." word of the generated code:
+    # every character Tcl would substitute, and the braces (the code of a
+    # loop or an if is a braced word), comes out literally
+    proc textEscape { str } {
+        return [regsub -all {[][${}\\"]} $str {\\&}]
+    }
+
+    # A value of the template (a literal, an argument of a filter, a key)
+    # as one word of the generated code, taken literally
+    proc tclWord { str } {
+        if { $str eq "" } { return "{}" }
+        regsub -all {[][${}\\"; \t]} $str {\\&} str
+        return [string map [list \n {\n} \r {\r}] $str]
+    }
+
+    # A string literal "..." or '...' that starts at index start of str.
+    # Backslash takes the next character literally. Returns the value and
+    # the index of the closing quote, or an error if there is none
+    proc scanLiteral { str start } {
+        set q [string index $str $start]
+        set value ""
+        set len [string length $str]
+        for { set i [expr {$start + 1}] } { $i < $len } { incr i } {
+            set c [string index $str $i]
+            if { $c eq "\\" && $i + 1 < $len } {
+                append value [string index $str [incr i]]
+            } elseif { $c eq $q } {
+                return [list $value $i]
+            } else {
+                append value $c
+            }
+        }
+        return -code error "unterminated string literal in template: $str"
+    }
+
     proc error2Html { str } {
         # regsub -all {(\{|\}|\")} $str {\\\1} str
         regsub -all "\\r\\n" $str "<br/>" str
@@ -244,35 +279,55 @@ namespace eval ::SimpleTemplater {
             set htmlEscape 1
         }
 
-        lappend objSplit {*}[split $object "|"]
-        set object [lindex $objSplit 0]
-        set transformFuncs [lrange $objSplit 1 end]
-        if { $debug } { puts stderr "object : '$object' transform functions: '$transformFuncs'" }
-        set objSplit ""
-        lappend objSplit {*}[split $object "."]
-        set mainObj [lindex $objSplit 0]
-        set rest [lrange $objSplit 1 end]
-        if { $object in $additionalAttributes } {
-            set newObj "\[::SimpleTemplater::objectExists ::SimpleTemplater::object $object $not_loop\]"
+        set object [string trim $object]
+        if { [string index $object 0] in {\" '} } {
+            # a string literal, maybe with filters: {{"css/app.css"|asset}}
+            lassign [scanLiteral $object 0] literal end
+            set rest [string trim [string range $object [expr {$end + 1}] end]]
+            if { $rest ne "" && [string index $rest 0] ne "|" } {
+                return -code error "unexpected '$rest' after string literal in template"
+            }
+            set transformFuncs [lrange [split $rest "|"] 1 end]
+            if { $debug } { puts stderr "literal : '$literal' transform functions: '$transformFuncs'" }
+            set newObj [tclWord $literal]
         } else {
-            set newObj "\[::SimpleTemplater::objectExists ::SimpleTemplater::object $mainObj $not_loop\]"
-            foreach index $rest {
-                if { [regexp "^\\d+$" $index] } {
-                    set newObj "\[::SimpleTemplater::listExists $newObj $index $not_loop\]"
-                } elseif { [regexp "^\\w+$" $index]} {
-                    set newObj "\[::SimpleTemplater::dictExists $newObj $index $not_loop\]"
+            lappend objSplit {*}[split $object "|"]
+            set object [string trim [lindex $objSplit 0]]
+            set transformFuncs [lrange $objSplit 1 end]
+            if { $debug } { puts stderr "object : '$object' transform functions: '$transformFuncs'" }
+            set objSplit ""
+            lappend objSplit {*}[split $object "."]
+            set mainObj [lindex $objSplit 0]
+            set rest [lrange $objSplit 1 end]
+            if { $object in $additionalAttributes } {
+                set newObj "\[::SimpleTemplater::objectExists ::SimpleTemplater::object [tclWord $object] $not_loop\]"
+            } else {
+                set newObj "\[::SimpleTemplater::objectExists ::SimpleTemplater::object [tclWord $mainObj] $not_loop\]"
+                foreach index $rest {
+                    if { [regexp "^\\d+$" $index] } {
+                        set newObj "\[::SimpleTemplater::listExists $newObj $index $not_loop\]"
+                    } elseif { [regexp "^\\w+$" $index]} {
+                        set newObj "\[::SimpleTemplater::dictExists $newObj $index $not_loop\]"
+                    }
                 }
             }
         }
 
         foreach _filter $transformFuncs {
-            foreach { filter _args } [split $_filter ":"] { break }
+            # the arguments are after the first ':' (they can have others)
+            set _args ""
+            if { [set colon [string first ":" $_filter]] >= 0 } {
+                set _args [string range $_filter [expr {$colon + 1}] end]
+                set _filter [string range $_filter 0 [expr {$colon - 1}]]
+            }
+            set filter $_filter
             set filter [string trim $filter]
             set args ""
             set _args [string trim [string trim $_args] "\""]
             foreach  arg [split $_args ,] {
-                lappend args [string trim $arg]
+                append args " " [tclWord [string trim $arg]]
             }
+            set args [string trim $args]
             if { $debug } { puts stderr "filter : $filter args : $args" }
             if [info exists customFilter($filter)] {
                 if { $args != "" } {
@@ -312,7 +367,6 @@ namespace eval ::SimpleTemplater {
         set operator    [lindex $params 2]
         set limiter     [lindex $params 3]
 
-        regsub -all {([][$\\])} $limiter {\\\1} limiter ;# disable command executions
         if { $operator ni $functionOperators($function) } { error "Unsupported operator '$operator' used!" }
         foreach it [split $iter ,] {
             set it [string trim $it]
@@ -320,6 +374,7 @@ namespace eval ::SimpleTemplater {
         }
         if { [regexp "^\"(.*)\"$" $limiter --> newLimiter] } {
             if { $debug } { puts stderr "Static limiter: '$limiter'"}
+            regsub -all {([][$\\])} $newLimiter {\\\1} newLimiter ;# disable command executions
             set limiter [staticData $newLimiter]
         } else {
             if { $debug } { puts stderr "Dynamic limiter: '$limiter'"}
@@ -337,11 +392,10 @@ namespace eval ::SimpleTemplater {
         set operator    [lindex $params 2]
         set limiter     [lindex $params 3]
 
-        regsub -all {([][$\\])} $iter {\\\1} iter       ;# disable command executions
-        regsub -all {([][$\\])} $limiter {\\\1} limiter ;# disable command executions
         if { $operator ni $functionOperators($function) } { error "Unsupported operator '$operator' used!" }
         if { [regexp "^\"(.*)\"$" $limiter --> newLimiter] } {
             if { $debug } { puts stderr "Static limiter: '$limiter'"}
+            regsub -all {([][$\\])} $newLimiter {\\\1} newLimiter ;# disable command executions
             set limiter [staticData $newLimiter]
         } else {
             if { $debug } { puts stderr "Dynamic limiter: '$limiter'"}
@@ -349,6 +403,7 @@ namespace eval ::SimpleTemplater {
         }
         if { [regexp "^\"(.*)\"$" $iter --> newIter] } {
             if { $debug } { puts stderr "Static iter: '$iter'"}
+            regsub -all {([][$\\])} $newIter {\\\1} newIter ;# disable command executions
             set iter [staticData {*}$newIter]
         } else {
             if { $debug } { puts stderr "Dynamic iter: '$iter'"}
@@ -369,10 +424,9 @@ namespace eval ::SimpleTemplater {
         set operator    [lindex $params 1]
         set var         [lindex $params 2]
 
-        regsub -all {([][$\\])} $var {\\\1} var       ;# disable command executions
-
         if { [regexp "^\"(.*)\"$" $var --> newVar] } {
             if { $debug } { puts stderr "Static variable: '$var'"}
+            regsub -all {([][$\\])} $newVar {\\\1} newVar ;# disable command executions
             set var [staticData {*}$newVar]
         } else {
             if { $debug } { puts stderr "Dynamic variable: '$var'"}
@@ -383,54 +437,136 @@ namespace eval ::SimpleTemplater {
         return "if \{ ${operator}(($var ne \"\") && ($var != 0)) \} \{"
     }
 
+    # A piece of template text, with its {{ }} expressions, as the inside
+    # of a "..." word of the generated code. The text is never evaluated.
     proc processLine { line } {
-        variable debug
-        variable loop
-
-        regsub -all {([][$\\])} $line {\\\1} line ;# disable command executions
-
+        set out ""
         set pos 0
-        set char_list [split $line {}]
-        set max_pos [llength $char_list]
-        if { !$max_pos } { set max_pos -1 }
-        set save ""
-        set start 0
-        set object ""
-        set last_open end
-        set str ""
-
-        while { $pos <= $max_pos } {
-            set double_char "[lindex $char_list $pos][lindex $char_list [expr $pos + 1]]"
-            if { $double_char == "\{\{" } {
-                set last_open [llength $save]
-                lappend save [lindex $char_list $pos]
-                incr pos
-                set start 1
-                set object ""
-                set init 1
-            } elseif { $start } {
-                if { $init } {
-                    incr pos
-                    set init 0
-                }
-                if { $double_char == "\}\}" } {
-                    lappend str [join [lrange $save 0 [expr $last_open - 1]] ""] [processObject [string trim [join $object ""]] 1]
-                    set save ""
-                    set object ""
-                    set start 0
-                    incr pos 2
-                } else {
-                    lappend object [lindex $char_list $pos]
-                    lappend save [lindex $char_list $pos]
-                    incr pos
-                }
-            } else {
-                lappend str [lindex $char_list $pos]
-                incr pos
+        while { [set s [string first "\{\{" $line $pos]] >= 0 } {
+            # the expression ends at the first closing pair not in a literal
+            set i [expr {$s + 2}]
+            while { [string index $line $i] in {" " "\t"} } { incr i }
+            if { [string index $line $i] in {\" '} &&
+                 ![catch { scanLiteral $line $i } lit] } {
+                set i [expr {[lindex $lit 1] + 1}]
             }
+            set e [string first "\}\}" $line $i]
+            if { $e < 0 } { break }
+            append out [textEscape [string range $line $pos [expr {$s - 1}]]] \
+                [processObject [string range $line [expr {$s + 2}] [expr {$e - 1}]] 1]
+            set pos [expr {$e + 2}]
         }
+        append out [textEscape [string range $line $pos end]]
+        return $out
+    }
 
-        return [dquoteEscape [join $str ""]]
+    # Is tag (the whole {% ... %}) a block tag of the parser?
+    proc isBlockTag { tag } {
+        variable functionPattern
+        variable functionPatternWithIndex
+        variable functionPatternTruthCheck
+        variable functionEndPattern
+        foreach re [list $functionPattern $functionPatternWithIndex \
+                        $functionPatternTruthCheck {{% *else *%}} $functionEndPattern] {
+            if { [regexp "^$re\$" $tag] } { return 1 }
+        }
+        return 0
+    }
+
+    # A line as a list of {text string} and {tag string}, the tags being
+    # the block tags in it; other {% %} stay in the text
+    proc splitLine { line } {
+        set tokens ""
+        set text ""
+        set pos 0
+        while { [set s [string first "\{%" $line $pos]] >= 0 } {
+            set e [string first "%\}" $line [expr {$s + 2}]]
+            if { $e < 0 } { break }
+            set tag [string range $line $s [expr {$e + 1}]]
+            if { [isBlockTag $tag] } {
+                append text [string range $line $pos [expr {$s - 1}]]
+                if { $text ne "" } { lappend tokens text $text }
+                lappend tokens tag $tag
+                set text ""
+            } else {
+                append text [string range $line $pos [expr {$e + 1}]]
+            }
+            set pos [expr {$e + 2}]
+        }
+        append text [string range $line $pos end]
+        if { $text ne "" } { lappend tokens text $text }
+        return $tokens
+    }
+
+    # Append to the line being rendered (the last one), for the text that
+    # follows a block tag in the same line of the template
+    proc appendOut { str } {
+        variable renderedData
+        if { [llength $renderedData] } {
+            lset renderedData end [lindex $renderedData end]$str
+        } else {
+            lappend renderedData $str
+        }
+    }
+
+    # The code of a block tag. indent is cosmetic (the generated code).
+    proc emitTag { tag indent } {
+        variable debug
+        variable functionPattern
+        variable functionEndPattern
+        variable functionPatternWithIndex
+        variable functionPatternTruthCheck
+        variable lappendCmd
+        variable callStack
+
+        set loop_enabled {
+            for
+        }
+        set indent "${indent}[string repeat " " [string length $lappendCmd]]"
+
+        if { [regexp "^$functionPattern\$" $tag --> function iter operator limiter] } {
+            if { $debug } { puts stderr "function:$function iter:$iter operator:$operator limiter:$limiter" }
+            lappend callStack $function
+            set params [list $function $iter $operator $limiter]
+            if { $function in $loop_enabled } {
+                bufferOut "${indent}set ::SimpleTemplater::loop(last_loop) \[incr ::SimpleTemplater::loopCnt\]"
+                bufferOut "${indent}set ::SimpleTemplater::loop(\$::SimpleTemplater::loop(last_loop)) 0"
+                bufferOut "${indent}set ::SimpleTemplater::object(loop.count) \$::SimpleTemplater::loop(\$::SimpleTemplater::loop(last_loop))"
+            }
+            bufferOut "${indent}[processFunc_${function} $params]"
+            if { $function in $loop_enabled } {
+                bufferOut "[string repeat " " 4]${indent}incr ::SimpleTemplater::loop(\$::SimpleTemplater::loop(last_loop))"
+                bufferOut "[string repeat " " 4]${indent}set ::SimpleTemplater::object(loop.count) \$::SimpleTemplater::loop(\$::SimpleTemplater::loop(last_loop))"
+            }
+        } elseif { [regexp "^$functionPatternWithIndex\$" $tag --> function iter operator limiter] } {
+            if { $debug } { puts stderr "function:$function iter:$iter operator:$operator limiter:$limiter" }
+            lappend callStack $function
+            set params [list $function $iter $operator $limiter]
+            bufferOut "${indent}[processFuncWithIndex_${function} $params]"
+        } elseif { [regexp "^$functionPatternTruthCheck\$" $tag --> function operator var] } {
+            if { $debug } { puts stderr "function:$function operator: $operator variable:$var" }
+            lappend callStack $function
+            set params [list $function $operator $var]
+            bufferOut "${indent}[processFuncTruthiness_${function} $params]"
+        } elseif { [regexp {^{% *else *%}$} $tag] } {
+            if { [lindex $callStack end] ne "if" } {
+                return -code error "else without if in template"
+            }
+            bufferOut "${indent}\} else \{"
+        } elseif { [regexp "^$functionEndPattern\$" $tag --> function_close] } {
+            set function [lindex $callStack end]
+            if { $function ne $function_close } {
+                return -code error "end$function_close without $function_close in template"
+            }
+            set callStack [lrange $callStack 0 end-1]
+            bufferOut " ${indent}\}"
+            if { $function in $loop_enabled } {
+                bufferOut "${indent}set ::SimpleTemplater::loop(last_loop) \[incr ::SimpleTemplater::loopCnt -1\]"
+                bufferOut "${indent}set ::SimpleTemplater::object(loop.count) \$::SimpleTemplater::loop(\$::SimpleTemplater::loop(last_loop))"
+            }
+        } else {
+            return -code error "unknown block tag $tag"
+        }
     }
 
     proc codeGenerator { code } {
@@ -442,87 +578,60 @@ namespace eval ::SimpleTemplater {
         close $fh
     }
 
+    # The code of a template (a list of lines). Each line of the template
+    # is a line of the output, but a line with only a block tag (and
+    # spaces) leaves none. Block tags can also be anywhere in a line, with
+    # text, expressions and other tags.
     proc parser { template_var } {
         upvar $template_var template
 
-        variable object
-        variable debug
-        variable functionPattern
-        variable functionEndPattern
-        variable functionPatternWithIndex
-        variable functionPatternTruthCheck
         variable lappendCmd
         variable _bufferOut
-
-        set loop_enabled {
-            for
-        }
-
-        set call_stack ""
+        variable callStack ""
 
         foreach line $template {
-            if { [regexp "(^\\s*)$functionPattern" $line --> indent function iter operator limiter] } {
-                if { $debug } { puts stderr "function:$function iter:$iter operator:$operator limiter:$limiter" }
-                lappend call_stack $function
-                set params [list $function $iter $operator $limiter]
-                set indent "${indent}[string repeat " " [string length $lappendCmd]]"
+            set tokens [splitLine $line]
+            set tags [llength [lsearch -all -exact $tokens tag]]
 
-                if { $function in $loop_enabled } {
-                    bufferOut "${indent}set ::SimpleTemplater::loop(last_loop) \[incr ::SimpleTemplater::loopCnt\]"
-                    bufferOut "${indent}set ::SimpleTemplater::loop(\$::SimpleTemplater::loop(last_loop)) 0"
-                    bufferOut "${indent}set ::SimpleTemplater::object(loop.count) \$::SimpleTemplater::loop(\$::SimpleTemplater::loop(last_loop))"
-                }
-                bufferOut "${indent}[processFunc_${function} $params]"
-                if { $function in $loop_enabled } {
-                    bufferOut "[string repeat " " 4]${indent}incr ::SimpleTemplater::loop(\$::SimpleTemplater::loop(last_loop))"
-                    bufferOut "[string repeat " " 4]${indent}set ::SimpleTemplater::object(loop.count) \$::SimpleTemplater::loop(\$::SimpleTemplater::loop(last_loop))"
-                }
-                continue
-            } elseif { [regexp "(^\\s*)$functionPatternWithIndex" $line --> indent function iter operator limiter] } {
-                if { $debug } { puts stderr "function:$function iter:$iter operator:$operator limiter:$limiter" }
-                lappend call_stack $function
-                set params [list $function $iter $operator $limiter]
-                set indent "${indent}[string repeat " " [string length $lappendCmd]]"
-                bufferOut "${indent}[processFuncWithIndex_${function} $params]"
-                continue
-            } elseif { [regexp "(^\\s*)$functionPatternTruthCheck" $line --> indent function operator var] } {
-                if { $debug } { puts stderr "function:$function operator: $operator variable:$var" }
-                lappend call_stack $function
-                set params [list $function $operator $var]
-                set indent "${indent}[string repeat " " [string length $lappendCmd]]"
-                bufferOut "${indent}[processFuncTruthiness_${function} $params]"
+            if { $tags == 0 } {
+                bufferOut "$lappendCmd \"[processLine $line]\""
                 continue
             }
 
-            if {
-                [apply { { line out_var } {
-                    upvar $out_var out
-                    set out ""
-                    if { [regexp "(^\\s*){% *(else) *%}" $line --> indent object] } {
-                        set out "${indent}\} else \{"
-                        return 1
+            # a block tag alone in its line
+            if { $tags == 1 } {
+                set texts [lmap { type str } $tokens {
+                    if { $type ne "text" } continue
+                    set str
+                }]
+                if { [string trim [join $texts ""]] eq "" } {
+                    set indent ""
+                    if { [lindex $tokens 0] eq "text" } { set indent [lindex $tokens 1] }
+                    emitTag [lindex $tokens [expr {[lsearch -exact $tokens tag] + 1}]] $indent
+                    continue
+                }
+            }
+
+            # block tags in a line: it starts a line of the output, which
+            # the text after each tag goes on
+            set started 0
+            foreach { type str } $tokens {
+                if { $type eq "text" } {
+                    if { $started } {
+                        bufferOut "::SimpleTemplater::appendOut \"[processLine $str]\""
+                    } else {
+                        bufferOut "$lappendCmd \"[processLine $str]\""
                     }
-                    return 0
-                }} $line else_block]
-            } {
-                set indent "[string repeat " " [string length $lappendCmd]]"
-                bufferOut "${indent}$else_block"
-                continue
-            }
-
-            if { [regexp "(^\\s*)$functionEndPattern" $line --> indent function_close] } {
-                set function [lindex $call_stack end]
-                set call_stack [lrange $call_stack 0 end-1]
-                set indent "${indent}[string repeat " " [string length $lappendCmd]]"
-                bufferOut " ${indent}\}"
-                if { $function in $loop_enabled } {
-                    bufferOut "${indent}set ::SimpleTemplater::loop(last_loop) \[incr ::SimpleTemplater::loopCnt -1\]"
-                    bufferOut "${indent}set ::SimpleTemplater::object(loop.count) \$::SimpleTemplater::loop(\$::SimpleTemplater::loop(last_loop))"
+                } else {
+                    if { !$started } { bufferOut "$lappendCmd {}" }
+                    emitTag $str ""
                 }
-                continue
+                set started 1
             }
+        }
 
-            bufferOut "$lappendCmd \"[processLine $line]\""
+        if { [llength $callStack] } {
+            return -code error "missing end[lindex $callStack end] in template"
         }
 
         return [join $_bufferOut \n]
