@@ -1,0 +1,28 @@
+package require tcltest
+namespace import ::tcltest::*
+
+source [file join [file dirname [file normalize [info script]]] .. SimpleTemplater.tcl]
+
+set dir [file join [file dirname [file normalize [info script]]] extends]
+
+proc norm {s} { string trim [regsub -all {\s+} $s " "] }
+
+test extends_blocks_and_defaults {a block not given keeps the layout's content} -body {
+    norm [::SimpleTemplater::render $dir/pages/page.html {name <ana> site trails}]
+} -result {<html><title>Default title</title> <body> <p>a &amp; b \1 &lt;ana&gt;</p> <i>partial &lt;ana&gt;</i> <footer>footer of trails</footer> </body></html>}
+
+test extends_none {a template without extends is rendered as it is} -body {
+    norm [::SimpleTemplater::render $dir/pages/plain.html {name ana}]
+} -result {<p>plain ana</p>}
+
+test extends_missing_layout {} -body {
+    ::SimpleTemplater::renderString x {}
+    set f [makeFile {{% extends nope.html %}} bad.html]
+    ::SimpleTemplater::render $f {}
+} -returnCodes error -match glob -result {extends nope.html not found*}
+
+test extends_chain {a layout that extends another} -body {
+    norm [::SimpleTemplater::render $dir/pages/admin_page.html {site x}]
+} -result {<html><title>Admin</title> <body><p>dashboard</p> <footer>footer of x</footer> </body></html>}
+
+cleanupTests

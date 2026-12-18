@@ -442,17 +442,6 @@ namespace eval ::SimpleTemplater {
         close $fh
     }
 
-    proc applyExtendsTemplate { templatePath templateContent } {
-        set fullText [join $templateContent \n]
-        regexp {{%\s+extends\s+("|')(.+)("|')\s+%}} $fullText -> _ tplname
-	regexp {{%\s+extends\s+("|')(.+)("|')\s+%}} $fullText -> _ tplname
-
-	if { $tplName != "" } {
-	    
-	}
-    }
-	
-
     proc parser { template_var } {
         upvar $template_var template
 
@@ -551,6 +540,7 @@ namespace eval ::SimpleTemplater {
         set template ""
         set error 0
         set fh [open $template_file r]
+        fconfigure $fh -encoding utf-8
 
         if { [catch {
             while { ![eof $fh] } {
@@ -591,79 +581,103 @@ namespace eval ::SimpleTemplater {
         array set object [list]
     }
 
-    # use to render template with extends and include
-    # @param templateDirs list of dirs when is templates files
-    # @param templatePath template relative path/name
-    # @param ctx template args to interpolation
+    # Resolve {% extends %} and {% include %} of a template (a list of
+    # lines, in the variable named template): the result, also a list of
+    # lines, has the blocks of the template in the layout. A block the
+    # template does not define keeps the content it has in the layout.
+    # Layouts can extend other layouts. Paths are relative to the
+    # directory of the file that names them, with or without quotes.
+    # Blocks cannot be nested.
+    # @param dir directory of the template
+    # @param template name of the variable with the lines of the template
     proc templateExtends { dir template } {
+        upvar $template contents
+        set src [resolveTemplate $dir [join $contents \n]]
+        set contents [clearEmptyLines [split $src \n]]
+    }
 
-	upvar $template contents 
+    variable extendsRegex {\{%\s*?extends\s+?["']?([^"'\s%]+?)["']?\s*?%\}}
+    variable includeRegex {\{%\s*?include\s+?["']?([^"'\s%]+?)["']?\s*?%\}}
+    variable blockRegex {\{%\s*?block\s+?(\w+?)\s*?%\}(.*?)\{%\s*?endblock\s*?%\}}
 
-	set contents_str [join $contents \n]
-	
-	if { ![regexp -line {{%\s+extends\s+(.+)\s+%}} $contents_str -> tplName ] } {
-	    puts "template does not extends layout"
-	    #return [split $templateContent \n]
-	    return ;#[lsearch -all -inline -not -exact [split $templateContent \n] {}]
-	}
+    proc resolveTemplate { dir src { depth 0 } } {
+        variable extendsRegex
+        variable blockRegex
 
-	regsub -line {{%\s+extends\s+(.+)\s+%}} $contents_str {} rc
+        if { $depth > 20 } {
+            return -code error "too many levels of extends"
+        }
 
-	set contents_str $rc
-	
-	# apply extends template, replace blocks
-	set extendsFile $dir/$tplName
+        set src [applyIncludes $dir $src]
 
-	if { ![file isfile $extendsFile] } {
-	    return -code error "extends $tplName not found at $dir"
-	}
+        if { ![regexp $extendsRegex $src -> tplName] } {
+            return $src
+        }
 
-	set blockRegex {{%\s*?block\s+(\w+)\s*?%}(.*?){%\s*?endblock\s*?%}}
+        set layoutFile [file join $dir $tplName]
+        if { ![file isfile $layoutFile] } {
+            return -code error "extends $tplName not found at $dir"
+        }
 
-	set extendsContents [join [readTemplate $extendsFile] \n]
+        set blocks [dict create]
+        foreach { _ name body } [regexp -all -inline $blockRegex $src] {
+            dict set blocks $name $body
+        }
 
-	set matches [regexp -line -all -inline $blockRegex $extendsContents]
-	set mainBlocks {}
-	    
-	foreach {_ blockName blockContent} $matches {
-	    lappend mainBlocks $blockName
-	}
+        set layout [join [readTemplate $layoutFile] \n]
+        # a layout that extends another keeps its blocks, to be replaced there
+        set keepBlocks [regexp $extendsRegex $layout]
+        set out ""
+        while { [regexp -indices $blockRegex $layout all nameIdx bodyIdx] } {
+            lassign $all s e
+            append out [string range $layout 0 [expr {$s - 1}]]
+            set name [string range $layout {*}$nameIdx]
+            if { [dict exists $blocks $name] } {
+                set body [dict get $blocks $name]
+                dict unset blocks $name
+            } else {
+                set body [string range $layout {*}$bodyIdx]
+            }
+            if { $keepBlocks } {
+                append out "{% block $name %}$body{% endblock %}"
+            } else {
+                append out $body
+            }
+            set layout [string range $layout [expr {$e + 1}] end]
+        }
+        append out $layout
+        if { $keepBlocks } {
+            # blocks this layout does not have go on to the one it extends
+            dict for { name body } $blocks {
+                append out "{% block $name %}$body{% endblock %}"
+            }
+        }
 
-	set matches [regexp -all -inline $blockRegex $contents_str ]
+        resolveTemplate [file dirname $layoutFile] $out [expr {$depth + 1}]
+    }
 
-	set blocks [dict create]
-	foreach {_ blockName blockContent} $matches {
-	    dict set blocks $blockName $blockContent
-	}
+    # Replace each {% include file %} with the contents of the file,
+    # whose own includes are relative to its directory
+    proc applyIncludes { dir src { depth 0 } } {
+        variable includeRegex
 
-	foreach block $mainBlocks {
-	    if { ![dict exists $blocks $block] } {
-		return -code error \
-		    "block $block from template $tplName not found in template $templateFullPath to apply"
-	    }
-	    
-	    set content [dict get $blocks $block]
-	    regsub $blockRegex $extendsContents $content rc
-	    set extendsContents $rc
-	}
+        if { $depth > 20 } {
+            return -code error "too many levels of include"
+        }
 
-	set includeRegex {{%\s*?include\s+(.*?)\s*?%}}
-	set matches [regexp -all -inline $includeRegex $extendsContents]
-
-	foreach {_ tplName} $matches {
-	    set f $dir/$tplName
-
-	    if { ![file isfile $f] } {
-		return -code error "include file $tplName not found at $dir"
-	    }
-	    
-	    set includeContents [join [readTemplate $f] \n]
-	    regsub $includeRegex $extendsContents $includeContents rc
-	    set extendsContents $rc
-	}
-
-	# remove empty lines
-	set contents [clearEmptyLines [split $extendsContents \n]]
+        set out ""
+        while { [regexp -indices $includeRegex $src all nameIdx] } {
+            lassign $all s e
+            append out [string range $src 0 [expr {$s - 1}]]
+            set name [string range $src {*}$nameIdx]
+            set f [file join $dir $name]
+            if { ![file isfile $f] } {
+                return -code error "include file $name not found at $dir"
+            }
+            append out [applyIncludes [file dirname $f] [join [readTemplate $f] \n] [expr {$depth + 1}]]
+            set src [string range $src [expr {$e + 1}] end]
+        }
+        append out $src
     }
 
     proc clearEmptyLines {buff} {
