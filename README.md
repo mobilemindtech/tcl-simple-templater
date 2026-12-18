@@ -145,6 +145,12 @@ puts [::SimpleTemplater::render "states.tpl" [dict create \
     ] \
 ]]
 ```
+#### Cache
+`render` and `renderString` compile each template once, to a proc, and keep
+it. A file template is compiled again when it, or a template it extends or
+includes, changes on disk; string templates are kept by their text (the last
+500). `::SimpleTemplater::clearCache` empties the cache.
+
 #### Pre-compiled templates for faster executions
 ```tcl
 package require "SimpleTemplater"

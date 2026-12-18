@@ -537,6 +537,10 @@ namespace eval ::SimpleTemplater {
     }
 
     proc readTemplate { template_file } {
+        variable readFiles
+        if { [info exists readFiles] } {
+            dict set readFiles [file normalize $template_file] [file mtime $template_file]
+        }
         set template ""
         set error 0
         set fh [open $template_file r]
@@ -684,61 +688,119 @@ namespace eval ::SimpleTemplater {
 	lsearch -all -inline -not -exact $buff {}    
     }
 
-    proc render { template obj } {
-        variable object
+    # Compiled templates: each one is a proc, which Tcl compiles to bytecode
+    # once. A file template is compiled again when it, or a template it
+    # extends or includes, changes (its mtime).
+    #   fileCache: normalized path -> {proc {file mtime ...}}
+    #   stringCache: template text -> proc (at most maxStrings)
+    namespace eval compiled {}
+    variable fileCache [dict create]
+    variable stringCache [dict create]
+    variable maxStrings 500
+    variable procCnt 0
+
+    proc CodeProc { code } {
+        variable procCnt
         variable debug
-        variable loop
-        variable loopCnt
-        variable _bufferOut
-        variable invalidTemplateLoopString
+        if { $debug } {
+            puts stderr $code
+            codeGenerator $code
+        }
+        set name ::SimpleTemplater::compiled::t[incr procCnt]
+        proc $name {} $code
+        return $name
+    }
 
-	if {![file exists $template]} {
-	    return -code error "template $template not found"
-	}
+    proc Fresh { deps } {
+        dict for { f mtime } $deps {
+            if { [catch {file mtime $f} m] || $m != $mtime } {
+                return 0
+            }
+        }
+        return 1
+    }
 
-	set contents [readTemplate $template]
-	set dir [file dirname $template]
-	set contents [templateExtends $dir contents]
+    proc FileProc { template } {
+        variable fileCache
+        variable readFiles
 
+        set key [file normalize $template]
+        if { [dict exists $fileCache $key] } {
+            lassign [dict get $fileCache $key] name deps
+            if { [Fresh $deps] } {
+                return $name
+            }
+            rename $name {}
+            dict unset fileCache $key
+        }
+        set readFiles [dict create]
+        try {
+            set contents [readTemplate $template]
+            templateExtends [file dirname $template] contents
+            init
+            set name [CodeProc [parser contents]]
+            dict set fileCache $key [list $name $readFiles]
+        } finally {
+            unset readFiles
+        }
+        return $name
+    }
+
+    proc StringProc { str } {
+        variable stringCache
+        variable maxStrings
+
+        if { [dict exists $stringCache $str] } {
+            return [dict get $stringCache $str]
+        }
+        set template [split [string map [list \r\n \n] $str] \n]
+        init
+        set name [CodeProc [parser template]]
+        if { [dict size $stringCache] >= $maxStrings } {
+            # the oldest goes
+            set old [lindex [dict keys $stringCache] 0]
+            rename [dict get $stringCache $old] {}
+            dict unset stringCache $old
+        }
+        dict set stringCache $str $name
+        return $name
+    }
+
+    # Forget the compiled templates
+    proc clearCache {} {
+        variable fileCache
+        variable stringCache
+        foreach name [concat [lmap {k v} $fileCache {lindex $v 0}] [dict values $stringCache]] {
+            catch {rename $name {}}
+        }
+        set fileCache [dict create]
+        set stringCache [dict create]
+    }
+
+    proc Run { name obj } {
+        variable object
         init
         loadData obj
-        # parray object
-        set output [parser contents]
-
-        if { $debug } {
-            puts stderr $output
-            codeGenerator $output
+        try {
+            $name
+        } on error {err opts} {
+            catch {unset object}
+            catch {flushRenderedData}
+            return -options $opts $err
         }
-        eval $output
-        unset object output
+        unset object
         return [flushRenderedData]
     }
 
+    proc render { template obj } {
+	if {![file exists $template]} {
+	    return -code error "template $template not found"
+	}
+        Run [FileProc $template] $obj
+    }
+
     proc renderString { str obj } {
-        variable object
-        variable debug
-        variable loop
-        variable loopCnt
-        variable _bufferOut
-        variable invalidTemplateLoopString
-
-        init
-        loadData obj
-        # parray object
-        set template ""
-        regsub "\\r\\n" $str "\\n" str
-        foreach line [split $str "\n"] {
-            lappend template $line
-        }
-        set output [parser template]
-
-        if { $debug } {
-            puts stderr $output
-            codeGenerator $output
-        }
-        eval $output
-        unset object output
-        return [flushRenderedData]
+        Run [StringProc $str] $obj
     }
 
     proc compile { template } {

@@ -1,0 +1,74 @@
+package require tcltest
+namespace import ::tcltest::*
+
+source [file join [file dirname [file normalize [info script]]] .. SimpleTemplater.tcl]
+
+proc norm {s} { string trim [regsub -all {\s+} $s " "] }
+
+# a different mtime, whatever the resolution of the file system
+proc touch_later {f} { file mtime $f [expr {[file mtime $f] + 5}] }
+
+test cache_reuses_the_proc {the second render runs the same compiled proc} -setup {
+    set d [makeDirectory cache1]
+    set f [makeFile {<p>{{name}}</p>} page.html $d]
+} -body {
+    ::SimpleTemplater::render $f {name a}
+    set p1 [lindex [dict get $::SimpleTemplater::fileCache [file normalize $f]] 0]
+    set out [::SimpleTemplater::render $f {name b}]
+    set p2 [lindex [dict get $::SimpleTemplater::fileCache [file normalize $f]] 0]
+    list [norm $out] [expr {$p1 eq $p2}]
+} -cleanup {
+    removeDirectory cache1
+} -result {<p>b</p> 1}
+
+test cache_template_changes {} -setup {
+    set d [makeDirectory cache2]
+    set f [makeFile {<p>old {{name}}</p>} page.html $d]
+} -body {
+    set a [norm [::SimpleTemplater::render $f {name x}]]
+    makeFile {<p>new {{name}}</p>} page.html $d
+    touch_later $f
+    list $a [norm [::SimpleTemplater::render $f {name x}]]
+} -cleanup {
+    removeDirectory cache2
+} -result {{<p>old x</p>} {<p>new x</p>}}
+
+test cache_layout_and_include_change {a change in a layout or an include compiles again} -setup {
+    set d [makeDirectory cache3]
+    set layout [makeFile {<main>{% block body %}{% endblock %}</main>} layout.html $d]
+    set part [makeFile {<i>one</i>} part.html $d]
+    set page [makeFile "{% extends layout.html %}\n{% block body %}{% include part.html %}{% endblock %}" page.html $d]
+} -body {
+    set a [norm [::SimpleTemplater::render $page {}]]
+    makeFile {<i>two</i>} part.html $d
+    touch_later $part
+    set b [norm [::SimpleTemplater::render $page {}]]
+    makeFile {<section>{% block body %}{% endblock %}</section>} layout.html $d
+    touch_later $layout
+    list $a $b [norm [::SimpleTemplater::render $page {}]]
+} -cleanup {
+    removeDirectory cache3
+} -result {{<main><i>one</i> </main>} {<main><i>two</i> </main>} {<section><i>two</i> </section>}}
+
+test cache_strings {} -body {
+    set a [::SimpleTemplater::renderString {hi {{n}}} {n 1}]
+    set b [::SimpleTemplater::renderString {hi {{n}}} {n 2}]
+    list $a $b [dict exists $::SimpleTemplater::stringCache {hi {{n}}}]
+} -result {{hi 1} {hi 2} 1}
+
+test cache_strings_bounded {} -body {
+    set ::SimpleTemplater::maxStrings 3
+    foreach i {1 2 3 4 5} { ::SimpleTemplater::renderString "t$i {{x}}" {x 0} }
+    dict size $::SimpleTemplater::stringCache
+} -cleanup {
+    set ::SimpleTemplater::maxStrings 500
+} -result 3
+
+test cache_clear {} -body {
+    ::SimpleTemplater::renderString {z} {}
+    ::SimpleTemplater::clearCache
+    list [dict size $::SimpleTemplater::fileCache] [dict size $::SimpleTemplater::stringCache] \
+        [llength [info commands ::SimpleTemplater::compiled::*]]
+} -result {0 0 0}
+
+cleanupTests
